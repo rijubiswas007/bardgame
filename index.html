@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>Flappy Bard — Mobile</title>
+<style>
+  :root{--bg:#70c5ce;--ground:#dca94d;--pipe:#2ea043}
+  html,body{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto,Arial}
+  #game{display:flex;align-items:center;justify-content:center;height:100vh;background:linear-gradient(#9fe8f0,#70c5ce);}
+  canvas{background:transparent;touch-action:none}
+  .overlay{position:fixed;left:0;right:0;top:8px;text-align:center;color:#003; font-weight:600}
+  .btn{position:fixed;right:12px;bottom:12px;padding:8px 12px;background:#fff;border-radius:10px;box-shadow:0 2px 6px rgba(0,0,0,.15)}
+</style>
+</head>
+<body>
+<div id="game">
+  <canvas id="c"></canvas>
+</div>
+<div class="overlay" id="scoreText">0 &nbsp; • High: 0</div>
+<button class="btn" id="muteBtn">🔊</button>
+<script>
+/* Flappy Bard - single-file, no external assets
+   - Mobile friendly (touch) + keyboard (space)
+   - Save high score in localStorage
+   - Robust collision and restart
+*/
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let DPR = Math.max(1, window.devicePixelRatio || 1);
+
+  // Preferred internal size; we'll scale to fit while keeping aspect ratio
+  const GAME_W = 480;
+  const GAME_H = 720;
+
+  function resize() {
+    const availW = window.innerWidth;
+    const availH = window.innerHeight;
+    // keep portrait orientation
+    const scale = Math.min(availW / GAME_W, availH / GAME_H);
+    canvas.width = Math.floor(GAME_W * scale * DPR);
+    canvas.height = Math.floor(GAME_H * scale * DPR);
+    canvas.style.width = Math.floor(GAME_W * scale) + 'px';
+    canvas.style.height = Math.floor(GAME_H * scale) + 'px';
+    ctx.setTransform(DPR * scale, 0, 0, DPR * scale, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+
+  // Game state
+  let state = 'menu'; // menu, playing, dead
+  let frame = 0;
+
+  // Bird
+  const bird = {
+    x: 120,
+    y: GAME_H/2,
+    w: 36,
+    h: 26,
+    vy: 0,
+    rotation: 0
+  };
+
+  const gravity = 1100; // px/s^2
+  const flapImpulse = -360; // px/s
+
+  // Pipes
+  const pipes = [];
+  const PIPE_W = 80;
+  const GAP = 200; // vertical gap height default
+  let pipeTimer = 0;
+  const PIPE_INTERVAL = 1.6; // seconds
+  const scrollSpeed = 180; // px/s
+
+  // Ground
+  const groundH = 120;
+
+  // Scoring
+  let score = 0;
+  let high = parseInt(localStorage.getItem('flappy_high')||'0');
+
+  // Input
+  let touched = false;
+
+  // Timing
+  let lastTs = performance.now();
+
+  // Sounds (simple with WebAudio) - fallback silent if not allowed
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  let muteds = false;
+
+  function tryInitAudio(){
+    if (!AudioCtx) return;
+    if (!audioCtx) audioCtx = new AudioCtx();
+  }
+
+  function playBeep(freq, duration=0.06, type = 'sine'){
+    if (muteds) return;
+    tryInitAudio();
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.value = 0.00001;
+    o.connect(g); g.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    g.gain.exponentialRampToValueAtTime(0.2, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    o.start(now); o.stop(now + duration + 0.02);
+  }
+
+  // Helpers
+  function rand(a,b){ return Math.floor(Math.random()*(b-a+1))+a }
+
+  function resetGame(){
+    state = 'menu';
+    bird.x = 120; bird.y = GAME_H/2; bird.vy = 0; bird.rotation = 0;
+    pipes.length = 0; pipeTimer = 0; score = 0; frame = 0;
+    updateScoreText();
+  }
+
+  function spawnPipe(){
+    const minY = 120;
+    const maxY = GAME_H - groundH - GAP - 80;
+    const topY = rand(minY, Math.max(minY, maxY));
+    pipes.push({x: GAME_W + 20, topY});
+  }
+
+  function updateScoreText(){
+    document.getElementById('scoreText').textContent = `${score}  • High: ${high}`;
+  }
+
+  function rectsOverlap(a,b){
+    return !(a.x + a.w < b.x || a.x > b.x + b.w || a.y + a.h < b.y || a.y > b.y + b.h);
+  }
+
+  function checkCollision(){
+    // ground collision
+    if (bird.y + bird.h/2 >= GAME_H - groundH) return true;
+    if (bird.y - bird.h/2 <= 0) return true;
+    // pipes
+    for (let p of pipes){
+      const topRect = {x: p.x, y: 0, w: PIPE_W, h: p.topY};
+      const bottomRect = {x: p.x, y: p.topY + GAP, w: PIPE_W, h: GAME_H - (p.topY + GAP) - groundH};
+      const birdRect = {x: bird.x - bird.w/2, y: bird.y - bird.h/2, w: bird.w, h: bird.h};
+      if (rectsOverlap(birdRect, topRect) || rectsOverlap(birdRect, bottomRect)) return true;
+    }
+    return false;
+  }
+
+  function flap(){
+    if (state === 'menu'){
+      state = 'playing';
+      playBeep(880,0.06,'sine');
+    }
+    if (state === 'playing'){
+      bird.vy = flapImpulse;
+      playBeep(1200,0.06,'triangle');
+    }
+    if (state === 'dead'){
+      resetGame();
+    }
+  }
+
+  // Input handlers
+  function onPointer(){
+    flap();
+  }
+  window.addEventListener('pointerdown', (e)=>{ e.preventDefault(); onPointer(); });
+  window.addEventListener('touchstart', (e)=>{ e.preventDefault(); onPointer(); }, {passive:false});
+  window.addEventListener('keydown', (e)=>{ if (e.code === 'Space') { e.preventDefault(); onPointer(); } });
+
+  // Mute button
+  const muteBtn = document.getElementById('muteBtn');
+  muteBtn.addEventListener('click', ()=>{ muteds = !muteds; muteBtn.textContent = muteds ? '🔈' : '🔊'; });
+
+  // Main loop
+  function loop(ts){
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+    frame++;
+
+    if (state === 'playing'){
+      // physics
+      bird.vy += gravity * dt;
+      bird.y += bird.vy * dt;
+      bird.rotation = Math.max(-0.8, Math.min(1.2, bird.vy / 600));
+
+      // pipes update
+      pipeTimer += dt;
+      if (pipeTimer > PIPE_INTERVAL){ pipeTimer = 0; spawnPipe(); }
+      for (let i = pipes.length -1; i>=0; i--){
+        pipes[i].x -= scrollSpeed * dt;
+        // score check: pass center
+        if (!pipes[i].scored && pipes[i].x + PIPE_W < bird.x){ pipes[i].scored = true; score++; if (score > high){ high = score; localStorage.setItem('flappy_high', String(high)); } updateScoreText(); playBeep(700,0.05,'sine'); }
+        if (pipes[i].x + PIPE_W < -20) pipes.splice(i,1);
+      }
+
+      // collision
+      if (checkCollision()){
+        state = 'dead';
+        playBeep(160,0.18,'sawtooth');
+      }
+    }
+
+    // draw
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function draw(){
+    // clear
+    ctx.clearRect(0,0,GAME_W,GAME_H);
+
+    // sky gradient
+    const g = ctx.createLinearGradient(0,0,0,GAME_H);
+    g.addColorStop(0,'#9fe8f0'); g.addColorStop(1,'#70c5ce');
+    ctx.fillStyle = g; ctx.fillRect(0,0,GAME_W,GAME_H);
+
+    // pipes
+    for (let p of pipes){
+      // top
+      ctx.fillStyle = '#2ea043';
+      roundRect(ctx, p.x, 0, PIPE_W, p.topY, 6); ctx.fill();
+      // bottom
+      const by = p.topY + GAP;
+      roundRect(ctx, p.x, by, PIPE_W, GAME_H - groundH - by, 6); ctx.fill();
+      // pipe caps (simple)
+      ctx.fillStyle = '#256b34';
+      ctx.fillRect(p.x - 6, p.topY - 10, PIPE_W + 12, 12);
+      ctx.fillRect(p.x - 6, by - 6, PIPE_W + 12, 12);
+    }
+
+    // ground
+    ctx.fillStyle = '#dca94d';
+    ctx.fillRect(0, GAME_H - groundH, GAME_W, groundH);
+    // ground pattern
+    ctx.fillStyle = 'rgba(0,0,0,0.06)';
+    for (let i=0;i<20;i++) ctx.fillRect((i*80 + ((frame%40)-40)), GAME_H - groundH + 6, 40, 12);
+
+    // bird (simple rounded rectangle with eye)
+    ctx.save();
+    ctx.translate(bird.x, bird.y);
+    ctx.rotate(bird.rotation);
+    // body
+    roundRect(ctx, -bird.w/2, -bird.h/2, bird.w, bird.h, 8);
+    ctx.fillStyle = '#ffcc00'; ctx.fill();
+    // wing
+    ctx.fillStyle = '#f0b400'; ctx.beginPath(); ctx.ellipse(-2,0,10,5,Math.PI/6,0,Math.PI*2); ctx.fill();
+    // eye
+    ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(6, -4, 3, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    // HUD / state messages
+    if (state === 'menu'){
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.font = '28px system-ui'; ctx.textAlign = 'center';
+      ctx.fillText('Tap to start', GAME_W/2, GAME_H/2 - 40);
+      ctx.font = '16px system-ui'; ctx.fillText('Tap or press space to flap', GAME_W/2, GAME_H/2 - 10);
+    }
+    if (state === 'dead'){
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(40, GAME_H/2 - 80, GAME_W - 80, 140);
+      ctx.fillStyle = '#fff'; ctx.font = '32px system-ui'; ctx.textAlign='center';
+      ctx.fillText('Game Over', GAME_W/2, GAME_H/2 - 30);
+      ctx.font = '20px system-ui'; ctx.fillText(`Score: ${score}`, GAME_W/2, GAME_H/2 );
+      ctx.fillText('Tap to retry', GAME_W/2, GAME_H/2 + 40);
+    }
+  }
+
+  function roundRect(ctx, x, y, w, h, r){
+    const minr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+minr, y);
+    ctx.arcTo(x+w, y, x+w, y+h, minr);
+    ctx.arcTo(x+w, y+h, x, y+h, minr);
+    ctx.arcTo(x, y+h, x, y, minr);
+    ctx.arcTo(x, y, x+w, y, minr);
+    ctx.closePath();
+  }
+
+  // start
+  resize(); resetGame(); updateScoreText(); lastTs = performance.now();
+  requestAnimationFrame(loop);
+
+  // Prevent accidental scrolling on mobile
+  window.addEventListener('touchmove', (e)=>{ if (state!=='menu') e.preventDefault(); }, {passive:false});
+
+  // Ensure user gesture to unlock audio on some browsers
+  window.addEventListener('pointerdown', ()=>{ tryInitAudio(); if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); }, {once:true});
+
+})();
+</script>
+</body>
+</html>
